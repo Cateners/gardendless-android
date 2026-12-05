@@ -339,15 +339,30 @@ class GameActivity : AppCompatActivity() {
                  */
                 @JavascriptInterface
                 fun exportText(name: String, content: String) {
-                    Log.e(TAG, "[export] exportText name=$name len=${content.length}")
                     webView.post {
                         beginExportSave(content.toByteArray(Charsets.UTF_8), name, "application/json")
                     }
+                }
+
+                @JavascriptInterface
+                fun exportBlob(name: String, mimeType: String, base64: String) {
+                    val bytes = try {
+                        Base64.decode(base64, Base64.DEFAULT)
+                    } catch (e: IllegalArgumentException) {
+                        Log.e(TAG, "[export] Invalid Blob payload", e)
+                        webView.post { showExportResult(false) }
+                        return
+                    }
+                    webView.post { beginExportSave(bytes, name, mimeType) }
                 }
             }, "GardendlessBridge")
 
             // 导出入口之一：游戏走浏览器路径时，以 <a download href="data:..."> 触发下载
             webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+                if (url.startsWith("blob:")) {
+                    Log.w(TAG, "[export] Blob download reached WebView without being handled by the page shim")
+                    return@setDownloadListener
+                }
                 if (!url.startsWith("data:")) return@setDownloadListener
 
                 // 解析 Data URI（形如 data:application/json;base64,XXXXX）
@@ -465,7 +480,13 @@ class GameActivity : AppCompatActivity() {
                 }
 
                 override fun onConsoleMessage(message: ConsoleMessage): Boolean {
-                    Log.e("WebViewJS", message.message())
+                    val priority = when (message.messageLevel()) {
+                        ConsoleMessage.MessageLevel.ERROR -> Log.ERROR
+                        ConsoleMessage.MessageLevel.WARNING -> Log.WARN
+                        ConsoleMessage.MessageLevel.LOG, ConsoleMessage.MessageLevel.TIP -> Log.INFO
+                        else -> Log.DEBUG
+                    }
+                    Log.println(priority, "WebViewJS", message.message())
                     return true
                 }
 
@@ -608,9 +629,15 @@ class GameActivity : AppCompatActivity() {
             EXPORT_SAVE_RESULT_CODE -> {
                 val bytes = pendingExport
                 pendingExport = null
-                // 用户取消保存时 data 为 null，直接丢弃暂存内容
                 val uri = data?.data
-                if (bytes != null && uri != null) saveExportTo(uri, bytes)
+                when {
+                    resultCode == RESULT_CANCELED -> Log.i(TAG, "[export] Save picker canceled")
+                    resultCode == RESULT_OK && bytes != null && uri != null -> saveExportTo(uri, bytes)
+                    else -> {
+                        Log.e(TAG, "[export] Save picker returned without a destination or payload")
+                        showExportResult(false)
+                    }
+                }
             }
         }
     }
@@ -622,32 +649,49 @@ class GameActivity : AppCompatActivity() {
      * 否则 SAF 会按 mime 再追加一个后缀（例如 .json 变成 .json.txt）。
      */
     private fun beginExportSave(bytes: ByteArray, name: String, fallbackMime: String?) {
-        pendingExport = bytes
+        if (pendingExport != null) {
+            Log.w(TAG, "[export] A save picker is already open")
+            return
+        }
         val type = mimeFromExtension(name)
-            ?: fallbackMime?.takeIf { it.isNotBlank() }
+            ?: fallbackMime?.substringBefore(';')?.trim()?.takeIf { it.isNotEmpty() }
             ?: "application/octet-stream"
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             this.type = type
             addCategory(Intent.CATEGORY_OPENABLE)
-            putExtra(Intent.EXTRA_TITLE, name)
+            putExtra(Intent.EXTRA_TITLE, name.ifBlank { suggestFileName(null, type) })
         }
-        startActivityForResult(intent, EXPORT_SAVE_RESULT_CODE)
+        pendingExport = bytes
+        try {
+            startActivityForResult(intent, EXPORT_SAVE_RESULT_CODE)
+            Log.i(TAG, "[export] Opened save picker (${bytes.size} bytes)")
+        } catch (e: Exception) {
+            pendingExport = null
+            Log.e(TAG, "[export] Could not open save picker", e)
+            showExportResult(false)
+        }
     }
 
     private fun saveExportTo(uri: Uri, bytes: ByteArray) {
         GlobalScope.launch(Dispatchers.IO) {
             val ok = runCatching {
-                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    ?: throw java.io.IOException("openOutputStream returned null")
-            }.isSuccess
-            withContext(Dispatchers.Main) {
-                Toast.makeText(
-                    this@GameActivity,
-                    if (ok) R.string.export_done else R.string.export_failed,
-                    Toast.LENGTH_SHORT
-                ).show()
+                contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
+                    ?: throw IOException("openOutputStream returned null")
+            }.onSuccess {
+                Log.i(TAG, "[export] Wrote ${bytes.size} bytes")
+            }.onFailure {
+                Log.e(TAG, "[export] Could not write the selected document (${it.javaClass.simpleName})")
             }
+            withContext(Dispatchers.Main) { showExportResult(ok.isSuccess) }
         }
+    }
+
+    private fun showExportResult(ok: Boolean) {
+        Toast.makeText(
+            this,
+            if (ok) R.string.export_done else R.string.export_failed,
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     /**

@@ -27,11 +27,11 @@
     var TAG = '[gd-next-shim]';
     var ORIGIN = 'https://appassets.androidplatform.net/';
 
-    // ── 全屏与导出文件名 ──
+    // ── 全屏与浏览器下载 ──
     // 以下两项在 WebView 下必须由原生接管：
     // - 全屏：polyfill 将 plugin:window|set_fullscreen 实现为空函数，且 WebView 对非 video
     //   元素不回调 onShowCustomView；
-    // - 导出文件名：polyfill 使用 prompt() 询问，而 WebView 不响应 prompt，恒返回 null。
+    // - Blob 下载：在页面内读取内容，再交给原生保存。
 
     // 游戏启动约 2 秒后会按自身状态同步一次 setFullscreen(false)，覆盖掉由原生从
     // SharedPreferences 恢复的全屏状态。因此在启动保护期内忽略这条自动同步的 false；
@@ -56,14 +56,43 @@
         return !!(el && el.getAttribute && (el.getAttribute('href') || '').indexOf('data:') === 0);
     }
 
+    function exportBlobDownload(anchor) {
+        var href = anchor.href;
+        if (!anchor.hasAttribute('download') || !href.startsWith('blob:')) return false;
+
+        var name = anchor.download;
+        // v0.16.31 revokes the object URL immediately after anchor.click() returns.
+        // Start the request here, while the URL still resolves to its Blob.
+        console.info(TAG, '[export] reading Blob download');
+        fetch(href).then(function (response) {
+            if (!response.ok) throw new Error('Blob request failed');
+            return response.blob();
+        }).then(function (blob) {
+            return new Promise(function (resolve, reject) {
+                var reader = new FileReader();
+                reader.onload = function () { resolve(reader.result); };
+                reader.onerror = function () { reject(reader.error); };
+                reader.readAsDataURL(blob);
+            }).then(function (dataUrl) {
+                bridge.exportBlob(name, blob.type, dataUrl.slice(dataUrl.indexOf(',') + 1));
+            });
+        }).catch(function () {
+            console.error(TAG, '[export] could not read or forward Blob download');
+        });
+        return true;
+    }
+
     var origAnchorClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () {
+        if (exportBlobDownload(this)) return;
         if (this.download && isDataHref(this)) setExportName(this.download);
         return origAnchorClick.apply(this, arguments);
     };
     document.addEventListener('click', function (e) {
         var a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
-        if (a && isDataHref(a)) setExportName(a.getAttribute('download'));
+        if (!a || e.defaultPrevented) return;
+        if (exportBlobDownload(a)) e.preventDefault();
+        else if (isDataHref(a)) setExportName(a.getAttribute('download'));
     }, true);
 
     // 标准 Fullscreen API 路径（游戏若改用该路径亦可覆盖）
